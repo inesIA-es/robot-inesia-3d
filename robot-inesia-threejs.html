@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Robot inesIA · estudio 3D (three.js)</title>
+<style>
+  :root { --crema:#FFF6EA; --tinta:#191932; --mandarina:#E85D1F; --lavanda:#C5C3F5; --marino:#12284B; }
+  html, body { margin:0; height:100%; background:var(--crema); overflow:hidden;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color:var(--tinta); }
+  canvas { display:block; }
+  #titulo { position:fixed; top:20px; left:24px; pointer-events:none; }
+  #titulo h1 { margin:0; font-size:clamp(26px,4vw,44px); letter-spacing:-0.02em; }
+  #titulo h1 span { color:var(--mandarina); }
+  #titulo p { margin:2px 0 0; font-size:14px; color:var(--marino); opacity:.8; }
+  #controles { position:fixed; bottom:20px; left:24px; display:flex; gap:8px; align-items:center; }
+  #controles button { font:inherit; font-size:14px; padding:8px 14px; border-radius:999px; cursor:pointer;
+    border:2px solid var(--tinta); background:var(--crema); color:var(--tinta); }
+  #controles button:hover, #controles button:focus-visible { background:var(--lavanda); outline:none; }
+  #tiempo { font-size:13px; font-variant-numeric:tabular-nums; color:var(--marino); min-width:64px; }
+  body.grabacion #titulo, body.grabacion #controles { display:none; }
+  @media (prefers-reduced-motion: reduce) { #controles button { transition:none; } }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="titulo"><h1>ines<span>IA</span></h1><p>Tu agencia de inteligencia artificial</p></div>
+<div id="controles">
+  <button id="pausa" type="button" aria-pressed="false">Pausa</button>
+  <button id="reinicio" type="button">Reiniciar</button>
+  <span id="tiempo" aria-live="off">0.0 s</span>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+
+// ---------------------------------------------------------------------------
+// Constantes (mismas que el script de Blender; coordenadas "estilo Blender":
+// X derecha, Y fondo, Z arriba; se convierten a three.js al aplicarlas)
+// ---------------------------------------------------------------------------
+const FPS = 24, DURACION_S = 8, FRAMES_TOTALES = FPS * DURACION_S;
+const CAMINAR = [1, 84], SALUDAR = [85, 168], REVERENCIA = [169, 192];
+const GIRO_HACIA_CAMARA = [86, 104], BRAZO_ARRIBA = [100, 166];
+const C = { crema:'#FFF6EA', tinta:'#191932', mandarina:'#E85D1F', lavanda:'#C5C3F5', marino:'#12284B', plato:'#F2E4D0' };
+const RADIO_PLATO = 3.3, ALTO_PLATO = 0.12;
+const INICIO_ROBOT_Y = 2.3, FIN_ROBOT_Y = 0.0, GIRO_ROBOT_SALUDO = -155, GIRO_ROBOT_FINAL = -90, CICLO_PASO = 24;
+// Órbita de 270º por tramos [fotograma ini, fin, grados ini, fin]: caminata, saludo (deriva lenta), cierre
+const ORBITA_TRAMOS = [[1, 90, 0, 180], [90, 168, 180, 230], [168, 190, 230, 270]], AZIMUT_INICIAL = -90;
+const DISTANCIA_CERCA = 7.0, DISTANCIA_LEJOS = 7.0, ALTURA_BAJA = 1.75, ALTURA_ALTA = 5.2;
+const LADO_IMAGEN = 1.5, ALTO_PIE_PANEL = 0.12, POS_PANEL = [2.05, 2.05, ALTO_PLATO], GIRO_PANEL = -45;
+// La imagen no viene en el repositorio: pon tu imagen como pon-tu-imagen.jpg junto a este HTML.
+const IMAGEN_PANEL = 'pon-tu-imagen.jpg';
+
+const params = new URLSearchParams(location.search);
+const tFijo = params.has('t') ? Math.max(0, parseFloat(params.get('t')) || 0) : null;
+if (params.get('grabacion') === '1') document.body.classList.add('grabacion');
+
+// Blender (x, y, z) → three (x, z, -y)
+const b2t = (x, y, z) => new THREE.Vector3(x, z, -y);
+const rad = THREE.MathUtils.degToRad;
+// Rotación Blender XYZ (grados) → three: rotX igual, rotY_blender → -rotZ_three, rotZ_blender → rotY_three
+function aplicarRot(obj, [rx, ry, rz]) { obj.rotation.set(rad(rx), rad(rz), -rad(ry), 'YZX'); }
+
+const suave = x => { x = Math.min(1, Math.max(0, x)); return x * x * (3 - 2 * x); };
+const muySuave = x => { x = Math.min(1, Math.max(0, x)); return x * x * x * (x * (6 * x - 15) + 10); };
+const tramo = (f, a, b) => Math.min(1, Math.max(0, (f - a) / (b - a)));
+
+// ---------------------------------------------------------------------------
+// Escena
+// ---------------------------------------------------------------------------
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.NoToneMapping;          // colores de marca fieles
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const escena = new THREE.Scene();
+escena.background = new THREE.Color(C.crema);
+escena.fog = new THREE.Fog(C.crema, 14, 30);
+const camara = new THREE.PerspectiveCamera(30, innerWidth / innerHeight, 0.1, 200);
+
+// Luz suave: hemisférica crema/lavanda + clave con sombras + relleno y contra
+escena.add(new THREE.HemisphereLight(0xfff8f0, 0xd9d6f2, 1.6));
+const clave = new THREE.DirectionalLight(0xfff3e6, 2.2);
+clave.position.copy(b2t(-4.5, -5.0, 6.5));
+clave.castShadow = true;
+clave.shadow.mapSize.set(2048, 2048);
+clave.shadow.radius = 6;
+clave.shadow.bias = -0.0004;
+Object.assign(clave.shadow.camera, { left:-5, right:5, top:5, bottom:-5, near:1, far:25 });
+escena.add(clave);
+const relleno = new THREE.DirectionalLight(0xeef0ff, 0.6); relleno.position.copy(b2t(5.5, -3, 3.5)); escena.add(relleno);
+const contra = new THREE.DirectionalLight(0xffe2d0, 0.8); contra.position.copy(b2t(1, 6, 5.5)); escena.add(contra);
+
+const matCache = {};
+function mat(color, { rug = 0.45, emis = 0, emisColor = null, basico = false } = {}) {
+  const k = [color, rug, emis, emisColor, basico].join('|');
+  if (!matCache[k]) {
+    matCache[k] = basico ? new THREE.MeshBasicMaterial({ color })
+      : new THREE.MeshStandardMaterial({ color, roughness: rug, metalness: 0,
+          emissive: emis ? (emisColor || color) : 0x000000, emissiveIntensity: emis });
+  }
+  return matCache[k];
+}
+function malla(geo, material, padre, pos = [0, 0, 0], sombra = true) {
+  const m = new THREE.Mesh(geo, material);
+  m.position.copy(b2t(...pos));
+  m.castShadow = sombra; m.receiveShadow = true;
+  padre.add(m); return m;
+}
+const caja = (w, d, h, r) => new RoundedBoxGeometry(w, h, d, 4, Math.min(r, w / 2, d / 2, h / 2) * 0.999);
+const cilindroColgando = (r, l) => new THREE.CylinderGeometry(r, r, l, 24).translate(0, -l / 2, 0);
+function articulacion(padre, pos) { const g = new THREE.Group(); g.position.copy(b2t(...pos)); padre.add(g); return g; }
+
+// Plató
+const suelo = malla(new THREE.CircleGeometry(40, 64).rotateX(-Math.PI / 2), mat(C.crema, { rug: .95 }), escena, [0, 0, 0], false);
+malla(new THREE.CylinderGeometry(RADIO_PLATO, RADIO_PLATO, ALTO_PLATO, 96), mat(C.plato, { rug: .6 }), escena, [0, 0, ALTO_PLATO / 2]);
+malla(new THREE.CylinderGeometry(RADIO_PLATO + .02, RADIO_PLATO + .02, .035, 96), mat(C.marino), escena, [0, 0, .02]);
+function anillo(r, g, material, z) { const m = malla(new THREE.TorusGeometry(r, g, 12, 160), material, escena, [0, 0, z], false); m.rotation.x = -Math.PI / 2; }
+anillo(RADIO_PLATO, .05, mat(C.lavanda, { rug: .35 }), ALTO_PLATO);
+anillo(RADIO_PLATO - .45, .025, mat(C.mandarina, { rug: .3, emis: .35 }), ALTO_PLATO);
+anillo(1.25, .022, mat(C.lavanda, { rug: .35 }), ALTO_PLATO);
+anillo(RADIO_PLATO + .6, .03, mat(C.lavanda, { rug: .35 }), 0);
+
+// Panel con la imagen ENTERA: plano cuadrado, UV 0..1 por defecto, sin recorte
+const panel = articulacion(escena, POS_PANEL);
+panel.rotation.y = rad(GIRO_PANEL);
+const altoCentro = ALTO_PIE_PANEL + LADO_IMAGEN / 2 + 0.12;
+malla(new THREE.CylinderGeometry(.35, .35, .05, 48), mat(C.tinta), panel, [0, .02, .025]);
+// el mástil termina dentro del marco: no asoma por la trasera
+malla(new THREE.CylinderGeometry(.03, .03, altoCentro, 16), mat(C.tinta), panel, [0, .02, altoCentro / 2]);
+malla(caja(LADO_IMAGEN + .16, .07, LADO_IMAGEN + .16, .03), mat(C.tinta), panel, [0, .02, altoCentro]);
+malla(caja(LADO_IMAGEN + .05, .02, LADO_IMAGEN + .05, .01), mat(C.mandarina), panel, [0, -.02, altoCentro]);
+const texImagen = new THREE.TextureLoader().load(IMAGEN_PANEL, () => pintar());
+texImagen.colorSpace = THREE.SRGBColorSpace;
+texImagen.anisotropy = renderer.capabilities.getMaxAnisotropy();
+const matImagen = new THREE.MeshBasicMaterial({ map: texImagen, toneMapped: false });
+malla(new THREE.PlaneGeometry(LADO_IMAGEN, LADO_IMAGEN), matImagen, panel, [0, -.035, altoCentro], false);
+// Trasera de marca: placa crema con «inesIA» en tinta y punto mandarina (mira a +Y de Blender = -Z de three)
+function texturaTrasera() {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 1024;
+  const g = cv.getContext('2d');
+  g.fillStyle = C.crema; g.fillRect(0, 0, 1024, 1024);
+  g.fillStyle = C.tinta; g.font = '700 220px system-ui, sans-serif';
+  g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('inesIA', 512, 452);
+  g.fillStyle = C.mandarina; g.beginPath(); g.arc(512, 712, 44, 0, Math.PI * 2); g.fill();
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8; return t;
+}
+const texTrasera = texturaTrasera();
+const trasera = malla(new THREE.PlaneGeometry(LADO_IMAGEN + .1, LADO_IMAGEN + .1),
+  new THREE.MeshStandardMaterial({ map: texTrasera, roughness: .5, emissive: 0xffffff, emissiveMap: texTrasera,
+    emissiveIntensity: .35 }), panel, [0, .0565, altoCentro], false);
+trasera.rotation.y = Math.PI;
+
+// Textura del pecho «inesIA» (canvas; sin fuentes externas)
+function texturaTexto() {
+  const cv = document.createElement('canvas'); cv.width = 512; cv.height = 160;
+  const g = cv.getContext('2d');
+  g.fillStyle = C.crema; g.fillRect(0, 0, cv.width, cv.height);
+  g.fillStyle = C.tinta; g.font = '700 104px system-ui, sans-serif';
+  g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText('inesIA', 256, 84);
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8; return t;
+}
+
+// Robot articulado
+const R = {};
+R.raiz = articulacion(escena, [0, INICIO_ROBOT_Y, ALTO_PLATO]);
+R.pelvis = articulacion(R.raiz, [0, 0, .62]);
+R.torso = articulacion(R.pelvis, [0, 0, 0]);
+const mCrema = mat(C.crema, { rug: .35 }), mTinta = mat(C.tinta, { rug: .4 }), mLav = mat(C.lavanda, { rug: .35 });
+const mMan = mat(C.mandarina, { rug: .35 }), mMarino = mat(C.marino, { rug: .4 });
+const mLuz = mat(C.lavanda, { rug: .3, emis: 1.6, emisColor: '#E9E8FF' }), mAntena = mat(C.mandarina, { rug: .3, emis: .9 });
+malla(caja(.5, .38, .16, .06), mTinta, R.torso, [0, 0, .04]);
+malla(caja(.72, .5, .62, .16), mCrema, R.torso, [0, 0, .43]);
+malla(caja(.735, .515, .06, .03), mMarino, R.torso, [0, 0, .17]);
+const etiqueta = malla(new THREE.PlaneGeometry(.5, .156), new THREE.MeshStandardMaterial({ map: texturaTexto(), roughness: .4 }), R.torso, [0, -.2505, .5], false);
+malla(new THREE.CylinderGeometry(.045, .045, .03, 24).rotateX(Math.PI / 2), mAntena, R.torso, [0, -.25, .31]);
+malla(new THREE.CylinderGeometry(.08, .08, .1, 24), mTinta, R.torso, [0, 0, .77]);
+R.cabeza = articulacion(R.torso, [0, 0, .78]);
+malla(caja(.68, .52, .5, .17), mCrema, R.cabeza, [0, 0, .28]);
+malla(caja(.54, .06, .36, .03), new THREE.MeshStandardMaterial({ color: C.tinta, roughness: .15 }), R.cabeza, [0, -.235, .28]);
+for (const x of [.12, -.12]) {
+  malla(new THREE.SphereGeometry(.05, 24, 16).scale(1, 1.35, .35), mLuz, R.cabeza, [x, -.268, .32], false);
+  malla(new THREE.CylinderGeometry(.085, .085, .07, 32).rotateZ(Math.PI / 2), mLav, R.cabeza, [x * 2.9, 0, .28]);
+}
+// Sonrisa: arco de toro (de 200º a 340º en el plano frontal)
+const sonrisa = malla(new THREE.TorusGeometry(.1, .014, 10, 32, rad(140)), mLuz, R.cabeza, [0, -.27, .25], false);
+sonrisa.rotation.z = rad(200);
+malla(new THREE.CylinderGeometry(.016, .016, .2, 12), mTinta, R.cabeza, [0, 0, .62]);
+malla(new THREE.SphereGeometry(.065, 24, 16), mAntena, R.cabeza, [0, 0, .75]);
+for (const [lado, x] of [['I', .43], ['D', -.43]]) {
+  const h = R['hombro' + lado] = articulacion(R.torso, [x, 0, .6]);
+  malla(new THREE.SphereGeometry(.095, 24, 16), mLav, h);
+  malla(cilindroColgando(.055, .25), mTinta, h);
+  const c = R['codo' + lado] = articulacion(h, [0, 0, -.25]);
+  malla(new THREE.SphereGeometry(.065, 20, 12), mLav, c);
+  malla(cilindroColgando(.05, .22), mTinta, c);
+  malla(new THREE.SphereGeometry(.09, 24, 16).scale(.85, 1.1, 1), mMan, c, [0, 0, -.27]);
+}
+for (const [lado, x] of [['I', .16], ['D', -.16]]) {
+  const k = R['cadera' + lado] = articulacion(R.pelvis, [x, 0, 0]);
+  malla(cilindroColgando(.07, .27), mTinta, k);
+  const r = R['rodilla' + lado] = articulacion(k, [0, 0, -.27]);
+  malla(new THREE.SphereGeometry(.075, 20, 12), mLav, r);
+  malla(cilindroColgando(.065, .24), mTinta, r);
+  malla(caja(.18, .28, .1, .045), mMarino, r, [0, -.04, -.3]);
+}
+
+// ---------------------------------------------------------------------------
+// Animación: misma lógica que pose() en Blender (f = fotograma, admite decimales)
+// ---------------------------------------------------------------------------
+function pose(f) {
+  const p = {};
+  const avance = muySuave(tramo(f, CAMINAR[0], CAMINAR[1] + 4));
+  const y = INICIO_ROBOT_Y + (FIN_ROBOT_Y - INICIO_ROBOT_Y) * avance;
+  const amp = suave(tramo(f, 1, 7)) * (1 - suave(tramo(f, CAMINAR[1] - 14, CAMINAR[1] + 2)));
+  const fase = 2 * Math.PI * (f - 1) / CICLO_PASO, s = Math.sin(fase);
+  const giro = GIRO_ROBOT_SALUDO * muySuave(tramo(f, ...GIRO_HACIA_CAMARA))
+    + (GIRO_ROBOT_FINAL - GIRO_ROBOT_SALUDO) * muySuave(tramo(f, ORBITA_TRAMOS[2][0], ORBITA_TRAMOS[2][1]));
+  p.raiz = [[0, y, ALTO_PLATO], [0, 0, giro]];
+  const rebote = 0.035 * amp * (0.5 - 0.5 * Math.cos(2 * fase));
+  p.pelvis = [[0, 0, .62 + rebote - .02 * amp], [0, 0, 4 * amp * s]];
+  for (const [lado, signo] of [['I', 1], ['D', -1]]) {
+    p['cadera' + lado] = [[signo * .16, 0, 0], [-26 * amp * s * signo, 0, 0]];
+    p['rodilla' + lado] = [[0, 0, -.27], [34 * amp * Math.max(0, signo * Math.cos(fase)) + 6 * amp, 0, 0]];
+    p['hombro' + lado] = [[signo * .43, 0, .6], [30 * amp * s * signo, -signo * 6, 0]];
+    p['codo' + lado] = [[0, 0, -.25], [-18 * amp, 0, 0]];
+  }
+  const sube = suave(tramo(f, BRAZO_ARRIBA[0], BRAZO_ARRIBA[0] + 12)) * (1 - suave(tramo(f, BRAZO_ARRIBA[1] - 12, BRAZO_ARRIBA[1] + 2)));
+  if (sube > 0) {
+    const osc = Math.sin(2 * Math.PI * (f - BRAZO_ARRIBA[0]) / 14);
+    p.hombroD = [[-.43, 0, .6], [-10 * sube, 6 + (144 + 8 * osc) * sube, 0]];
+    p.codoD = [[0, 0, -.25], [0, (20 + 28 * osc) * sube, 0]];
+  }
+  let asiente = 0, reverencia = 0;
+  if (f >= REVERENCIA[0]) {
+    const t = tramo(f, REVERENCIA[0], REVERENCIA[1]);
+    reverencia = 18 * Math.sin(Math.PI * Math.min(1, t / .7));
+    asiente = 12 * Math.sin(Math.PI * Math.max(0, (t - .55) / .45));
+  }
+  p.cabeza = [[0, 0, .78], [asiente + 3 * amp * Math.sin(2 * fase), 8 * sube, 0]];
+  p.torso = [[0, 0, 0], [reverencia, 0, 0]];
+  return p;
+}
+
+function azimutCamara(f) {
+  let g = ORBITA_TRAMOS[0][2];
+  for (const [ini, fin, g0, g1] of ORBITA_TRAMOS) if (f >= ini) g = g0 + (g1 - g0) * muySuave(tramo(f, ini, fin));
+  return g;
+}
+function camaraEn(f, robot) {
+  const az = rad(AZIMUT_INICIAL + azimutCamara(f));
+  const medio = Math.min(1, Math.sin(Math.PI * tramo(f, 1, 110)) ** 2 + .35 * Math.sin(Math.PI * tramo(f, 96, FRAMES_TOTALES)) ** 2);
+  const dist = DISTANCIA_CERCA + (DISTANCIA_LEJOS - DISTANCIA_CERCA) * medio;
+  const alt = ALTURA_BAJA + (ALTURA_ALTA - ALTURA_BAJA) * Math.pow(medio, 1.3) + .12 * Math.sin(3 * Math.PI * (f - 1) / (FRAMES_TOTALES - 1));
+  const peso = .5 * (1 - muySuave(tramo(f, 1, 50))) + .5 * muySuave(tramo(f, 168, 190));
+  const obj = [0, 1, 2].map(i => {
+    const r = robot[i] + (i === 2 ? 1.05 : 0), pn = POS_PANEL[i] + (i === 2 ? 1.2 : 0);
+    return r + (pn - r) * peso;
+  });
+  return { pos: [obj[0] + dist * Math.cos(az), obj[1] + dist * Math.sin(az), ALTO_PLATO + alt], obj };
+}
+
+function aplicar(f) {
+  const p = pose(f);
+  for (const [k, [loc, rot]] of Object.entries(p)) { R[k].position.copy(b2t(...loc)); aplicarRot(R[k], rot); }
+  const { pos, obj } = camaraEn(f, p.raiz[0]);
+  camara.position.copy(b2t(...pos));
+  camara.lookAt(b2t(...obj));
+}
+
+// ---------------------------------------------------------------------------
+// Bucle, controles y parámetros ?t= / ?grabacion=1
+// ---------------------------------------------------------------------------
+// La cámara de Blender es de 40 mm con sensor de 36 mm de ancho: igualamos el campo horizontal
+function ajustarTam() {
+  renderer.setSize(innerWidth, innerHeight);
+  camara.aspect = innerWidth / innerHeight;
+  const fovH = 2 * Math.atan(18 / 40);
+  camara.fov = THREE.MathUtils.radToDeg(2 * Math.atan(Math.tan(fovH / 2) / camara.aspect));
+  camara.updateProjectionMatrix();
+}
+addEventListener('resize', () => { ajustarTam(); pintar(); });
+ajustarTam();
+
+const btnPausa = document.getElementById('pausa'), btnReinicio = document.getElementById('reinicio');
+const etiquetaTiempo = document.getElementById('tiempo');
+let tiempo = tFijo ?? 0, pausado = tFijo !== null, ultimo = null;
+function pintar() {
+  const t = tFijo !== null ? Math.min(tFijo, DURACION_S) : tiempo % DURACION_S;
+  aplicar(1 + t * FPS * (FRAMES_TOTALES - 1) / FRAMES_TOTALES);
+  etiquetaTiempo.textContent = t.toFixed(1) + ' s';
+  renderer.render(escena, camara);
+}
+function bucle(ahora) {
+  if (!pausado && ultimo !== null) tiempo += (ahora - ultimo) / 1000;
+  ultimo = ahora;
+  pintar();
+  requestAnimationFrame(bucle);
+}
+btnPausa.addEventListener('click', () => {
+  pausado = !pausado;
+  btnPausa.textContent = pausado ? 'Seguir' : 'Pausa';
+  btnPausa.setAttribute('aria-pressed', String(pausado));
+});
+btnReinicio.addEventListener('click', () => { tiempo = 0; });
+if (tFijo !== null) {
+  btnPausa.disabled = btnReinicio.disabled = true;
+  pintar();
+  window.__listo = true;     // señal para herramientas de captura
+} else {
+  requestAnimationFrame(bucle);
+}
+</script>
+</body>
+</html>
