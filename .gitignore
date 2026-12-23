@@ -1,0 +1,8 @@
+# Tu imagen del panel: cada uno pone la suya, no se sube
+pon-tu-imagen.jpg
+# Salidas de render y escena generada
+render/
+robot-inesia.blend
+__pycache__/
+*.py[cod]
+.DS_Store
